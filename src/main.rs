@@ -1,6 +1,52 @@
 use prettytable::{Cell, Row, Table};
 use std::collections::HashSet;
-use std::process::Command;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::get_open_ports;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::get_open_ports;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::get_open_ports;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::{elevate, terminate};
+#[cfg(windows)]
+use windows::{elevate, terminate};
+
+#[cfg(test)]
+mod tests {
+    use super::get_open_ports;
+    use std::net::{TcpListener, UdpSocket};
+
+    #[test]
+    fn lists_current_process_tcp_and_udp_sockets() {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ports = get_open_ports().unwrap();
+        for (protocol, port) in [
+            ("tcp", tcp.local_addr().unwrap().port()),
+            ("udp", udp.local_addr().unwrap().port()),
+        ] {
+            assert!(
+                ports.iter().any(|entry| {
+                    entry.pid == std::process::id()
+                        && entry.port_number == port
+                        && entry.protocol == protocol
+                        && !entry.process_name.is_empty()
+                }),
+                "Missing {protocol} port {port} for the current process"
+            );
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Port {
@@ -11,87 +57,10 @@ struct Port {
     process_name: String,
 }
 
-fn get_open_ports() -> Vec<Port> {
-    let output = Command::new("ss")
-        .args(&["-tulnp"])
-        .output();
-
-    let mut ports = Vec::new();
-
-    match output {
-        Ok(result) => {
-            // Skip the header row printed by ss.
-            for line in String::from_utf8_lossy(&result.stdout).lines().skip(1) {
-                if let Some(port) = parse_port_line(line) {
-                    ports.push(port);
-                }
-            }
-        }
-        Err(_) => println!("Error running ss command"),
-    }
-    ports
-}
-
-fn extract_process_info(process_str: &str) -> (u32, String) {
-    if process_str.is_empty() || process_str == "" {
-        return (0, String::from("unknown"));
-    }
-
-    let name = if let Some(start) = process_str.find("((\"") {
-        let after = &process_str[start + 3..];
-        if let Some(end) = after.find('"') {
-            after[..end].to_string()
-        } else {
-            String::from("unknown")
-        }
-    } else {
-        String::from("unknown")
-    };
-
-    let pid = if let Some(start) = process_str.find("pid=") {
-        let after = &process_str[start + 4..];
-        let end = after.find(|c: char|!c.is_ascii_digit()).unwrap_or(after.len());
-        after[..end].parse().unwrap_or(0)
-    } else {
-        0
-    };
-
-    (pid, name)
-}
-
-fn parse_port_line(line: &str) -> Option<Port> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-
-    if parts.len() < 6 {
-        return None;
-    }
-
-    // Format Netid State ... Local Address: Port ...
-    let addr_port = parts[4];
-    let port_str = addr_port.rsplit(':').next().unwrap_or("0");
-    let port_number: u16  = port_str.parse().unwrap_or(0);
-    let process_str = parts.get(6).unwrap_or(&"-");
-    let (pid, process_name) = extract_process_info(process_str);
-
-    Some(Port {
-        port_number,
-        protocol: parts[0].to_string(),
-        state: parts[1].to_string(),
-        pid,
-        process_name,
-    })
-}
-
 fn kill_process(pid: u32) -> String {
-    let result = Command::new("kill").arg("-9").arg(pid.to_string()).output();
-
-    match result {
-        Ok(output) if output.status.success() => format!("✓ Process {pid} killed"),
-        Ok(output) => {
-            let err = String::from_utf8_lossy(&output.stderr);
-            format!("✗ Could not kill process {pid}: {}", err.trim())
-        }
-        Err(e) => format!("✗ Could not run kill for process {pid}: {e}"),
+    match terminate(pid) {
+        Ok(()) => format!("✓ Process {pid} killed"),
+        Err(error) => format!("✗ Could not kill process {pid}: {error}"),
     }
 }
 
@@ -133,26 +102,7 @@ fn kill_selected_ports(input: &str, ports: &[Port]) -> Vec<String> {
     results
 }
 
-fn ensure_sudo() {
-    let is_root = Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-        .unwrap_or(false);
-
-    if !is_root {
-        let args: Vec<String> = std::env::args().collect();
-        let current_exe = std::env::current_exe().expect("Cannot get current executable path");
-        Command::new("sudo")
-            .arg(current_exe)
-            .args(&args[1..]) // Skip the executable name.
-            .status()
-            .expect("Error running sudo");
-        std::process::exit(0);
-    }
-}
-
-fn print_ports_table(ports: &Vec<Port>) {
+fn print_ports_table(ports: &[Port]) {
     let mut seen = HashSet::new();
     let mut table = Table::new();
 
@@ -165,8 +115,12 @@ fn print_ports_table(ports: &Vec<Port>) {
     ]));
 
     for port in ports {
-        if port.pid == 0 { continue; }
-        if !seen.insert(port.port_number) { continue; }
+        if port.pid == 0 {
+            continue;
+        }
+        if !seen.insert(port.port_number) {
+            continue;
+        }
         table.add_row(Row::new(vec![
             Cell::new(&port.port_number.to_string()),
             Cell::new(&port.protocol),
@@ -180,37 +134,51 @@ fn print_ports_table(ports: &Vec<Port>) {
 }
 
 fn print_help() {
-    println!("
+    #[cfg(windows)]
+    let elevation = "Request administrator access in a new window";
+    #[cfg(unix)]
+    let elevation = "Run with sudo to see more processes";
+    println!(
+        "
 🔍 Portainer — Port Manager
 
 USAGE:
     portainer [OPTIONS]
 
 OPTIONS:
-    -s                          Run with sudo to see more processes
+    -s                          {elevation}
     -w, --watch <SECONDS>       Refreshes the list every N seconds
     -h, --help                  Shows this help
 
 EXAMPLES:
     portainer                 Lists open ports and lets you kill by port
     portainer -s              Lists ports with elevated privileges
-    portainer -s -w 3         Refreshes every 3 seconds with sudo
-");
+    portainer -s -w 3         Refreshes every 3 seconds with elevated privileges
+"
+    );
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
-        return;
+        return ExitCode::SUCCESS;
     }
 
     if args.iter().any(|a| a == "-s") {
-        ensure_sudo();
+        return match elevate() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Could not elevate privileges: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
-    let watch_secs = args.iter()
+    let watch_secs = args
+        .iter()
         .position(|a| a == "--watch" || a == "-w")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse::<u64>().ok());
@@ -220,7 +188,13 @@ fn main() {
         print!("\x1B[2J\x1B[1;1H");
         println!("🔍 Portainer\n");
 
-        let mut ports = get_open_ports();
+        let mut ports = match get_open_ports() {
+            Ok(ports) => ports,
+            Err(error) => {
+                eprintln!("Could not list ports: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
         ports.sort_by_key(|p| p.port_number);
         print_ports_table(&ports);
 
@@ -242,13 +216,13 @@ fn main() {
                 let mut input = String::new();
                 if let Err(error) = std::io::stdin().read_line(&mut input) {
                     eprintln!("Error reading ports: {error}");
-                    return;
+                    return ExitCode::FAILURE;
                 }
                 let input = input.trim();
 
                 if input.is_empty() {
                     println!("👋 Exiting...");
-                    return;
+                    return ExitCode::SUCCESS;
                 }
 
                 results = kill_selected_ports(input, &ports);
